@@ -43,7 +43,7 @@ def format_duration(seconds: int, lang: str = "en") -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def _progress_bar(current_seconds: float, total_seconds: Optional[int], length: int = 20) -> str:
+def _progress_bar(current_seconds: float, total_seconds: Optional[int], length: int = 14) -> str:
     """
     Builds a plain text progress bar out of filled/unfilled block
     characters. Text based on purpose, an embed field can't host a
@@ -106,7 +106,23 @@ def now_playing_embed(track: Track, lang: str = "en", current_seconds: Optional[
     return embed
 
 
-def queue_embed(tracks: list[Track], page: int = 0, per_page: int = 10, lang: str = "en") -> discord.Embed:
+def queue_embed(queue, page: int = 0, per_page: int = 10, lang: str = "en") -> discord.Embed:
+    """
+    Shows the whole session, history and upcoming both, in the order
+    tracks were originally queued. The currently playing track (if
+    any) gets an arrow marker right where it naturally sits in that
+    order instead of being pulled out to the top, the list is meant to
+    read like "here's the playlist, and here's where we are in it",
+    not like a fresh reshuffled preview every time playback moves.
+
+    Numbers shown here match what /remove expects, both walk the same
+    `queue.tracks` list in the same order.
+
+    Deliberately never shows the shuffle bag's actual draw order, that
+    stays internal, this is always the plain queued order regardless
+    of whether shuffle is on.
+    """
+    tracks = queue.tracks
     start = page * per_page
     end = start + per_page
     slice_ = tracks[start:end]
@@ -116,10 +132,12 @@ def queue_embed(tracks: list[Track], page: int = 0, per_page: int = 10, lang: st
         embed.description = t("embed_queue_empty", lang)
         return embed
 
+    current = queue.current
     lines = []
     for i, track in enumerate(slice_, start=start + 1):
         duration = format_duration(track.duration_seconds, lang)
-        lines.append(f"`{i}.` **{escape_title(track.title)}** — {duration}")
+        marker = "▶ " if track is current else ""
+        lines.append(f"`{i}.` {marker}**{escape_title(track.title)}** — {duration}")
 
     embed.description = "\n".join(lines)
     embed.set_footer(text=t("embed_queue_footer", lang, count=len(tracks), page=page + 1))

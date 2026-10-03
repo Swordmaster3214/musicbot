@@ -5,6 +5,7 @@ caching, voting) lives in its own module and gets called from here.
 Keeps this file focused purely on "user said X, do Y" mapping.
 """
 import asyncio
+import random
 from typing import Optional
 
 import discord
@@ -12,7 +13,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import config
-from core.queue_manager import QueueManager
+from core.queue_manager import QueueManager, SHUFFLE_MODE_BAG, SHUFFLE_MODE_RANDOM
 from core.player import PlayerManager
 from core.vote_manager import VoteManager
 from db.cache import SongCache
@@ -91,6 +92,17 @@ class NowPlayingView(discord.ui.View):
         await player.seek_seconds(10)
         await interaction.followup.send(t("seeked_forward_by", self.lang, seconds=10, user=interaction.user.display_name))
 
+    @discord.ui.button(label="Previous song", emoji="⏮️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_previous")
+    async def previous_song(self, interaction: discord.Interaction, button: discord.ui.Button):
+        owns = self.cog._owns_current_track(self.guild_id, interaction.user.id)
+        if not await self.cog._gate(interaction, self.guild_id, "action_previous", self.lang, owns_target=owns):
+            return
+        player = self.cog.player_manager.get(self.guild_id)
+        if await player.previous():
+            await interaction.followup.send(t("went_back_by", self.lang, user=interaction.user.display_name))
+        else:
+            await interaction.followup.send(t("nothing_earlier", self.lang))
+
     @discord.ui.button(label="Skip song", emoji="⏭️", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_skip_song")
     async def skip_song(self, interaction: discord.Interaction, button: discord.ui.Button):
         owns = self.cog._owns_current_track(self.guild_id, interaction.user.id)
@@ -102,14 +114,15 @@ class NowPlayingView(discord.ui.View):
 
     @discord.ui.button(label="Shuffle", emoji="🔀", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_shuffle")
     async def shuffle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # touches every track in the queue, not just one person's, so
-        # ownership doesn't factor in here
+        # a mode switch for the whole queue, not a single track, so no
+        # ownership bypass
         if not await self.cog._gate(interaction, self.guild_id, "action_shuffle", self.lang):
             return
         queue = self.cog.queue_manager.get(self.guild_id)
-        queue.shuffle()
+        queue.shuffle = not queue.shuffle
         self.cog.player_manager.get(self.guild_id).schedule_prewarm()
-        await interaction.followup.send(t("queue_shuffled_by", self.lang, user=interaction.user.display_name))
+        state = t("state_enabled", self.lang) if queue.shuffle else t("state_disabled", self.lang)
+        await interaction.followup.send(t("shuffle_state_by", self.lang, state=state, user=interaction.user.display_name))
 
     @discord.ui.button(label="Loop Track", emoji="🔂", style=discord.ButtonStyle.secondary, row=1, custom_id="btn_loop_track")
     async def loop_toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -244,6 +257,21 @@ class Music(commands.Cog):
         """Marks every track in the list as queued by user_id, regardless of which source module built it."""
         for track in tracks:
             track.requested_by = user_id
+
+    def _enforce_queue_cap(self, queue, incoming_count: int) -> bool:
+        """
+        Makes room for `incoming_count` more tracks by trimming the
+        oldest already-played history off the front of the queue
+        first, and only refuses the add if there still isn't enough
+        room after that. Returns True if the add should go ahead.
+
+        MAX_QUEUE_SIZE of 0 means unlimited, matches config.py's
+        existing convention.
+        """
+        if not config.MAX_QUEUE_SIZE:
+            return True
+        queue.trim_to(config.MAX_QUEUE_SIZE)
+        return len(queue.tracks) + incoming_count <= config.MAX_QUEUE_SIZE
 
     async def _gate(
         self,
@@ -544,8 +572,8 @@ class Music(commands.Cog):
                 await interaction.followup.send(t("err_no_results_query", lang))
                 return
 
-            if config.MAX_QUEUE_SIZE and len(queue) + len(tracks) > config.MAX_QUEUE_SIZE:
-                logger.debug("[play] aborting, queue size limit reached")
+            if not self._enforce_queue_cap(queue, len(tracks)):
+                logger.debug("[play] aborting, queue size limit reached even after trimming history")
                 await interaction.followup.send(t("err_max_queue", lang, max=config.MAX_QUEUE_SIZE))
                 return
 
@@ -599,7 +627,7 @@ class Music(commands.Cog):
 
         return await youtube_source.search_or_resolve(query)
 
-    @app_commands.command(name="shuffleplay", description="Play a playlist link with the queue shuffled")
+    @app_commands.command(name="shuffleplay", description="Queue a playlist link, shuffled, without touching what's already queued")
     @app_commands.describe(query="A YouTube or Spotify playlist link")
     async def shuffleplay(self, interaction: discord.Interaction, query: str):
         lang = self._lang(interaction.guild_id)
@@ -621,10 +649,23 @@ class Music(commands.Cog):
                 await interaction.followup.send(t("err_no_results_playlist", lang))
                 return
 
+            # trim old history to make room if we're near the cap, same
+            # as /play, but this command has never hard-rejected a
+            # playlist for going over size and that's staying as-is,
+            # trimming just keeps the backing queue from growing
+            # unbounded off the back of a big playlist drop
+            if config.MAX_QUEUE_SIZE:
+                queue.trim_to(config.MAX_QUEUE_SIZE)
+
             self._stamp_requester(tracks, interaction.user.id)
 
+            # shuffle this batch on its own before it ever touches the
+            # queue, so whatever's already sitting there (played or
+            # not) keeps its order. this is what makes /shuffleplay a
+            # one-time "drop this playlist in randomized" action,
+            # distinct from the persistent /shuffle mode toggle
+            random.shuffle(tracks)
             queue.add_many(tracks)
-            queue.shuffle()
 
             for t_ in tracks:
                 if t_.source == "direct" and not direct_source.has_metadata(t_):
@@ -650,24 +691,44 @@ class Music(commands.Cog):
             except Exception as followup_err:
                 logger.error(f"[shuffleplay] could not send failure followup message: {followup_err}")
 
-    @app_commands.command(name="shuffle", description="Shuffle the current queue")
+    @app_commands.command(name="shuffle", description="Toggle persistent shuffle mode for the queue")
     async def shuffle(self, interaction: discord.Interaction):
         guild_id = interaction.guild_id
         lang = self._lang(guild_id)
-        # reorders everyone's tracks, so no ownership bypass
+        # a mode switch for the whole queue, not a single track, so no
+        # ownership bypass
         if not await self._gate(interaction, guild_id, "action_shuffle", lang):
             return
         queue = self.queue_manager.get(guild_id)
-        queue.shuffle()
+        queue.shuffle = not queue.shuffle
         self.player_manager.get(guild_id).schedule_prewarm()
-        await interaction.followup.send(t("queue_shuffled", lang))
+        state = t("state_enabled", lang) if queue.shuffle else t("state_disabled", lang)
+        await interaction.followup.send(t("shuffle_state", lang, state=state))
 
-    @app_commands.command(name="queue", description="Show the current queue")
+    @app_commands.command(name="shufflemode", description="Choose how shuffle mode picks songs")
+    @app_commands.describe(mode="Bag avoids repeats until everyone's had a turn, random is a true independent draw each time")
+    @app_commands.choices(mode=[
+        app_commands.Choice(name="Bag (no repeats until everyone's had a turn)", value=SHUFFLE_MODE_BAG),
+        app_commands.Choice(name="True random", value=SHUFFLE_MODE_RANDOM),
+    ])
+    async def shuffle_mode(self, interaction: discord.Interaction, mode: app_commands.Choice[str]):
+        guild_id = interaction.guild_id
+        lang = self._lang(guild_id)
+        # changes how the shared shuffle mode behaves for everyone, not
+        # a single track, so no ownership bypass
+        if not await self._gate(interaction, guild_id, "action_shufflemode", lang):
+            return
+        queue = self.queue_manager.get(guild_id)
+        queue.shuffle_mode = mode.value
+        self.player_manager.get(guild_id).schedule_prewarm()
+        await interaction.followup.send(t("shufflemode_set", lang, mode=mode.name))
+
+    @app_commands.command(name="queue", description="Show the whole queue, played and upcoming")
     @app_commands.describe(page="Page number, starting at 1")
     async def show_queue(self, interaction: discord.Interaction, page: int = 1):
         lang = self._lang(interaction.guild_id)
         queue = self.queue_manager.get(interaction.guild_id)
-        embed = queue_embed(queue.upcoming, page=max(page - 1, 0), lang=lang)
+        embed = queue_embed(queue, page=max(page - 1, 0), lang=lang)
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name="clearqueue", description="Clear the entire queue")
@@ -679,7 +740,7 @@ class Music(commands.Cog):
             return
         queue = self.queue_manager.get(guild_id)
         count = len(queue)
-        queue.clear()
+        queue.clear_upcoming()
         self.player_manager.get(guild_id).schedule_prewarm()
         await interaction.followup.send(t("queue_cleared", lang, count=count))
 
@@ -688,19 +749,26 @@ class Music(commands.Cog):
     async def remove(self, interaction: discord.Interaction, position: int):
         guild_id = interaction.guild_id
         lang = self._lang(guild_id)
-
-        # ownership here is scoped to the specific track being removed,
-        # not whatever's currently playing, so we peek at it before the
-        # vote gate instead of popping it off first
         queue = self.queue_manager.get(guild_id)
         idx = position - 1
-        target = queue.upcoming[idx] if 0 <= idx < len(queue.upcoming) else None
-        owns = target is not None and target.requested_by == interaction.user.id
 
+        # bounds and the "that's currently playing" check both happen
+        # up front, before anyone votes on something that was never
+        # going to succeed either way
+        if not (0 <= idx < len(queue.tracks)):
+            await interaction.response.send_message(t("remove_nothing", lang))
+            return
+
+        target = queue.tracks[idx]
+        if target is queue.current:
+            await interaction.response.send_message(t("err_remove_current", lang))
+            return
+
+        owns = target.requested_by == interaction.user.id
         if not await self._gate(interaction, guild_id, "action_remove", lang, owns_target=owns):
             return
 
-        track = queue.remove_at(idx)
+        track = queue.remove_at_absolute(idx)
         if track is None:
             await interaction.followup.send(t("remove_nothing", lang))
         else:
@@ -745,6 +813,19 @@ class Music(commands.Cog):
         player = self.player_manager.get(guild_id)
         await player.skip()
         await interaction.followup.send(t("skipped", lang))
+
+    @app_commands.command(name="previous", description="Go back to the previous song")
+    async def previous(self, interaction: discord.Interaction):
+        guild_id = interaction.guild_id
+        lang = self._lang(guild_id)
+        owns = self._owns_current_track(guild_id, interaction.user.id)
+        if not await self._gate(interaction, guild_id, "action_previous", lang, owns_target=owns):
+            return
+        player = self.player_manager.get(guild_id)
+        if await player.previous():
+            await interaction.followup.send(t("went_back", lang))
+        else:
+            await interaction.followup.send(t("nothing_earlier", lang))
 
     @app_commands.command(name="seekforward", description="Jump forward within the current song")
     @app_commands.describe(seconds="How many seconds to jump ahead, defaults to 10")

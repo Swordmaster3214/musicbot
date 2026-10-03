@@ -9,7 +9,7 @@ from typing import Optional, Callable, Awaitable
 
 import discord
 
-from core.queue_manager import GuildQueue
+from core.queue_manager import GuildQueue, SHUFFLE_MODE_RANDOM
 from sources.youtube import Track
 import sources.youtube as youtube_source
 import sources.direct as direct_source
@@ -54,6 +54,14 @@ class GuildPlayer:
         # before an explicit skip or stop, so a looped track doesn't
         # just come right back after the user asked to move past it.
         self._force_ignore_loop = False
+
+        # which way the after-playback callback should advance the
+        # queue once the current track stops. "next" is the default,
+        # a track ending naturally (or an explicit /skip) should just
+        # move forward. previous() flips this to "previous" for one
+        # advance only, it gets reset back to "next" the moment the
+        # callback consumes it.
+        self._pending_direction = "next"
 
         self._connect_lock = asyncio.Lock()
 
@@ -238,7 +246,26 @@ class GuildPlayer:
         """
         Pulls the next track off the queue and plays it. Gets called
         automatically when a song finishes, via the after= callback
-        discord.py gives us on VoiceClient.play.
+        discord.py gives us on VoiceClient.play, and by /skip.
+        """
+        await self._advance("next", ignore_loop=ignore_loop)
+
+    async def play_previous(self):
+        """
+        Steps back to the previous track in history and plays it.
+        Called by /previous (and the matching button) the same way
+        play_next backs a natural advance or /skip.
+        """
+        await self._advance("previous")
+
+    async def _advance(self, direction: str, ignore_loop: bool = False):
+        """
+        Shared implementation behind play_next and play_previous, they
+        only differ in which GuildQueue method pulls the track
+        (next() vs previous()) and in whether autoplay gets a chance
+        to kick in, there's no backward equivalent of "pull a mix",
+        going back just stops at the start of history if there's
+        nothing earlier.
 
         Everything from the idle check through the actual play() call
         happens under _playback_lock, so if two callers land here at
@@ -250,69 +277,70 @@ class GuildPlayer:
 
         If a track fails to resolve at all (age restriction, a
         persistent 403, youtube's rate limit wall), this doesn't just
-        give up on the whole queue, it notifies on_stream_error and
-        loops around to try whatever's next instead. That loop stays
+        give up, it notifies on_stream_error and loops around to try
+        the next track in the same direction instead. That loop stays
         inside the same _playback_lock acquisition rather than
-        recursing into play_next again, asyncio.Lock isn't reentrant
+        recursing back into this method, asyncio.Lock isn't reentrant
         and a straight recursive call here would just deadlock against
         itself.
         """
         async with self._playback_lock:
             if self.voice_client and (self.voice_client.is_playing() or self.voice_client.is_paused()):
-                logger.debug(f"[play_next] guild {self.guild_id}: already playing/paused, backing off")
+                logger.debug(f"[play_{direction}] guild {self.guild_id}: already playing/paused, backing off")
                 return
 
             track = None
             audio_source = None
 
             while True:
-                track = self.queue.next(ignore_loop=ignore_loop)
-                logger.debug(f"[play_next] guild {self.guild_id}: queue.next() -> {track.title if track else None}")
+                track = self.queue.next(ignore_loop=ignore_loop) if direction == "next" else self.queue.previous()
+                logger.debug(f"[play_{direction}] guild {self.guild_id}: queue.{direction}() -> {track.title if track else None}")
 
                 try:
-                    if track is None and self.queue.autoplay:
+                    if track is None and direction == "next" and self.queue.autoplay:
                         logger.info(f"[play_next] guild {self.guild_id}: queue is empty, autoplay is on, pulling a mix track")
                         self._resolve_task = asyncio.ensure_future(self._pull_autoplay_track())
                         track = await self._resolve_task
 
                     if track is None:
-                        logger.debug(f"[play_next] guild {self.guild_id}: nothing to play, staying idle")
-                        return  # queue's empty and autoplay is off (or came up dry), just sit idle
+                        logger.debug(f"[play_{direction}] guild {self.guild_id}: nothing to play, staying idle")
+                        return  # nothing further in this direction, just sit idle
 
                     # if the prewarm step already resolved this exact track,
                     # get_playable_source below will see stream_url set and
                     # skip straight to building the ffmpeg source instead of
                     # doing the lookup all over again
                     source_module = direct_source if track.source == "direct" else youtube_source
-                    logger.info(f"[play_next] guild {self.guild_id}: resolving playable source for '{track.title}'")
+                    logger.info(f"[play_{direction}] guild {self.guild_id}: resolving playable source for '{track.title}'")
                     started = time.time()
                     self._resolve_task = asyncio.ensure_future(
                         source_module.get_playable_source(track, on_forbidden=self._make_forbidden_callback(track))
                     )
                     audio_source = await self._resolve_task
                     logger.debug(
-                        f"[play_next] guild {self.guild_id}: source ready for '{track.title}' "
+                        f"[play_{direction}] guild {self.guild_id}: source ready for '{track.title}' "
                         f"in {time.time() - started:.2f}s"
                     )
                 except asyncio.CancelledError:
                     # stop_and_clear cancelled us mid-lookup, bail out quietly
                     # instead of starting a track nobody asked for anymore
-                    logger.debug(f"[play_next] guild {self.guild_id}: resolution cancelled, likely a stop mid-lookup")
+                    logger.debug(f"[play_{direction}] guild {self.guild_id}: resolution cancelled, likely a stop mid-lookup")
                     return
                 except (youtube_source.AgeRestrictedError, youtube_source.StreamUnavailableError, youtube_source.RateLimitedError) as e:
                     logger.warning(
-                        f"[play_next] guild {self.guild_id}: '{track.title}' couldn't be resolved "
-                        f"({type(e).__name__}), skipping it and trying the next track"
+                        f"[play_{direction}] guild {self.guild_id}: '{track.title}' couldn't be resolved "
+                        f"({type(e).__name__}), skipping it and trying the {direction} track"
                     )
                     if self.on_stream_error:
                         await self.on_stream_error(track, _reason_for_error(e))
-                    # this track's a bust, force ignore_loop so a looped
-                    # track doesn't just come straight back around and
-                    # fail again, then loop back and grab whatever's next
+                    # this track's a bust, force ignore_loop (only relevant
+                    # going forward, harmless otherwise) so a looped track
+                    # doesn't just come straight back around and fail
+                    # again, then loop back and grab whatever's next
                     ignore_loop = True
                     continue
                 except Exception as e:
-                    logger.error(f"[play_next] guild {self.guild_id}: failed to resolve source for '{track.title}': {e}")
+                    logger.error(f"[play_{direction}] guild {self.guild_id}: failed to resolve source for '{track.title}': {e}")
                     raise
                 finally:
                     self._resolve_task = None
@@ -321,7 +349,7 @@ class GuildPlayer:
 
             if not self.voice_client or not self.voice_client.is_connected():
                 logger.error(
-                    f"[play_next] guild {self.guild_id}: about to play '{track.title}' but "
+                    f"[play_{direction}] guild {self.guild_id}: about to play '{track.title}' but "
                     f"voice_client is {self.voice_client!r} (connected="
                     f"{self.voice_client.is_connected() if self.voice_client else None}), "
                     f"this will likely fail"
@@ -330,7 +358,7 @@ class GuildPlayer:
             self.voice_client.play(audio_source, after=self._make_after_callback())
             self._position_accum = 0.0
             self._segment_start = time.time()
-            logger.info(f"[play_next] guild {self.guild_id}: now playing '{track.title}'")
+            logger.info(f"[play_{direction}] guild {self.guild_id}: now playing '{track.title}'")
             self.schedule_prewarm()
 
         if self.on_track_start:
@@ -347,6 +375,17 @@ class GuildPlayer:
         if not self.queue.upcoming:
             if self._prewarm_task is not None and not self._prewarm_task.done():
                 logger.debug(f"[prewarm] guild {self.guild_id}: queue emptied, cancelling in-flight prewarm")
+                self._prewarm_task.cancel()
+            self._prewarm_track = None
+            return
+
+        # true random shuffle draws independently every pick, there's
+        # no committed "next track" to warm ahead of time the way bag
+        # mode or sequential order both have, so there's nothing
+        # sensible to prewarm here
+        if self.queue.shuffle and self.queue.shuffle_mode == SHUFFLE_MODE_RANDOM:
+            if self._prewarm_task is not None and not self._prewarm_task.done():
+                logger.debug(f"[prewarm] guild {self.guild_id}: true random shuffle active, nothing fixed to prewarm")
                 self._prewarm_task.cancel()
             self._prewarm_track = None
             return
@@ -399,14 +438,12 @@ class GuildPlayer:
         out too, whichever track ends up last in history becomes the
         seed for the next pull, so the chain just keeps going.
         """
-        if not self.queue.history:
+        if not self.queue.played:
             logger.debug(f"[autoplay] guild {self.guild_id}: nothing's ever played, no seed to work from")
             return None  # nothing's ever played, no seed to work from
 
-        seed = self.queue.history[-1]
-        already_played = {t.url for t in self.queue.history}
-        if self.queue.current:
-            already_played.add(self.queue.current.url)
+        seed = self.queue.played[-1]
+        already_played = {t.url for t in self.queue.played}
 
         mix_tracks = await youtube_source.get_mix_tracks(seed.url, already_played)
         if not mix_tracks:
@@ -435,9 +472,11 @@ class GuildPlayer:
             ignore_loop = self._force_ignore_loop
             self._force_ignore_loop = False
 
-            fut = asyncio.run_coroutine_threadsafe(
-                self.play_next(ignore_loop=ignore_loop), self.bot.loop
-            )
+            direction = self._pending_direction
+            self._pending_direction = "next"
+
+            coro = self.play_previous() if direction == "previous" else self.play_next(ignore_loop=ignore_loop)
+            fut = asyncio.run_coroutine_threadsafe(coro, self.bot.loop)
             try:
                 fut.result()
             except Exception as e:
@@ -471,10 +510,12 @@ class GuildPlayer:
 
     async def stop_and_clear(self):
         """
-        Full stop. Halts playback, wipes the queue, and turns off both
-        loop flags. Loop settings shouldn't be able to keep the queue
-        going after someone explicitly hits stop, that would defeat
-        the whole point of the button.
+        Full stop. Halts playback and wipes the queue back to a blank
+        slate, tracks, history, and every toggle (loop, autoplay,
+        shuffle) all reset. A full stop is meant to be a fresh start,
+        so there's no reason to let a stale loop or shuffle setting
+        (or a pile of history nothing will ever reference again)
+        outlive it.
 
         Also cancels any resolution work play_next might currently be
         doing in the background (a yt-dlp stream lookup, an autoplay
@@ -489,8 +530,6 @@ class GuildPlayer:
         """
         logger.info(f"[player] guild {self.guild_id}: stop_and_clear requested")
         self._force_ignore_loop = True
-        self.queue.loop_current = False
-        self.queue.loop_queue = False
 
         if self._resolve_task is not None and not self._resolve_task.done():
             logger.debug(f"[player] guild {self.guild_id}: cancelling in-flight resolve task")
@@ -503,15 +542,13 @@ class GuildPlayer:
         if self.voice_client and (self.voice_client.is_playing() or self.voice_client.is_paused()):
             self.voice_client.stop()
 
-        self.queue.clear()
-        self.queue.current = None
+        self.queue.reset()
 
     async def skip(self):
         """
         Skips the current track, ignoring track loop. Queue loop is
         untouched, so if the queue is set to loop, skipping the last
-        looped track still rolls back around to the start of history
-        like normal.
+        looped track still rolls back around to the start like normal.
         """
         logger.info(f"[player] guild {self.guild_id}: skip requested")
         if self.voice_client and (self.voice_client.is_playing() or self.voice_client.is_paused()):
@@ -519,6 +556,31 @@ class GuildPlayer:
             self.voice_client.stop()
         else:
             await self.play_next(ignore_loop=True)
+
+    async def previous(self) -> bool:
+        """
+        Steps back to the previous track in history. Returns False
+        without touching playback if there's nothing earlier to go
+        back to, that's a plain "couldn't do it" outcome rather than
+        an error, same as pause()/resume() returning False when
+        there's nothing to pause or resume.
+
+        Uses the same stop-and-let-the-after-callback-restart
+        mechanism skip() does: stopping playback fires the after
+        callback, which normally advances forward, so this flips
+        _pending_direction for that one advance instead.
+        """
+        if not self.queue.has_previous():
+            logger.debug(f"[player] guild {self.guild_id}: previous requested but nothing earlier in history")
+            return False
+
+        logger.info(f"[player] guild {self.guild_id}: previous requested")
+        if self.voice_client and (self.voice_client.is_playing() or self.voice_client.is_paused()):
+            self._pending_direction = "previous"
+            self.voice_client.stop()
+        else:
+            await self.play_previous()
+        return True
 
     async def seek_seconds(self, delta: float):
         """

@@ -1,5 +1,5 @@
 """
-Wraps discord.FFmpegPCMAudio so we can see what ffmpeg is actually
+Wraps discord.FFmpegOpusAudio so we can see what ffmpeg is actually
 saying on stderr instead of it disappearing into devnull, which is
 what discord.py does with it by default.
 
@@ -67,14 +67,34 @@ class _StderrSink:
         pass
 
 
-def build_logged_ffmpeg_source(url: str, before_options: str, options: str, track_title: str, on_forbidden=None):
+def build_logged_ffmpeg_source(
+    url: str,
+    before_options: str,
+    options: str,
+    track_title: str,
+    on_forbidden=None,
+    copy_opus: bool = False,
+):
     """
-    Same as discord.FFmpegPCMAudio(url, before_options=..., options=...),
+    Same as discord.FFmpegOpusAudio(url, before_options=..., options=...),
     except ffmpeg's stderr actually gets routed to us and logged against
     the track, instead of vanishing or (as it turned out) leaking
     straight into the systemd journal unfiltered. on_forbidden, if
     given, gets called (no args) the first time a 403/Forbidden line
     shows up on that stream.
+
+    ffmpeg always hands discord.py finished Opus packets, so the bot's
+    own process never encodes audio. copy_opus picks how ffmpeg gets
+    there:
+
+    - True: the input is already 48 kHz stereo Opus (youtube's itag 251
+      over plain https), so ffmpeg just remuxes the packets, no decode
+      or re-encode. Only pass True when the caller knows the input
+      codec for sure, a non-Opus input with codec copy won't play.
+    - False: ffmpeg decodes whatever the input is (AAC from live streams
+      and the format="best" fallback, mp3/flac/etc from direct links)
+      and encodes it with libopus at 128 kbps, the same bitrate
+      discord.py's own encoder used before.
     """
     import discord
 
@@ -100,8 +120,9 @@ def build_logged_ffmpeg_source(url: str, before_options: str, options: str, trac
 
     sink = _StderrSink(_handle_line, track_title)
 
-    return discord.FFmpegPCMAudio(
+    return discord.FFmpegOpusAudio(
         url,
+        codec="copy" if copy_opus else None,
         before_options=before_options,
         options=options,
         stderr=sink,

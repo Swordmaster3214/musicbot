@@ -391,6 +391,30 @@ class Track:
     # play_next reused it instead of resolving fresh, which is the
     # prime suspect whenever a track suddenly throws a 403 mid-playback.
     stream_resolved_at: Optional[float] = None
+    # whether stream_url points at audio ffmpeg can pass straight
+    # through to discord without re-encoding (see _can_copy_opus).
+    # set alongside stream_url in resolve_stream, and reused with it
+    # by loops, prewarm and seeks.
+    stream_is_opus: bool = False
+
+
+def _can_copy_opus(info: dict) -> bool:
+    """
+    True only when the format yt-dlp picked is something discord can
+    take as-is: Opus, 48 kHz, stereo, over plain http(s). Anything
+    unknown counts as a no, a needless re-encode just costs some CPU,
+    a wrong guess means the track doesn't play.
+
+    In practice that's youtube's itag 251 (webm/opus). Live streams
+    (HLS, AAC), the format="best" fallback (usually muxed AAC) and any
+    other non-Opus pick all come back False and get encoded by ffmpeg.
+    """
+    return (
+        info.get("acodec") == "opus"
+        and info.get("asr") == 48000
+        and info.get("audio_channels") == 2
+        and info.get("protocol") in ("https", "http")
+    )
 
 
 async def search_or_resolve(query: str) -> list[Track]:
@@ -454,7 +478,7 @@ async def search_or_resolve(query: str) -> list[Track]:
     return tracks
 
 
-def _build_ffmpeg_source(stream_url: str, start_seconds: float = 0, track_title: str = "unknown", on_forbidden=None):
+def _build_ffmpeg_source(stream_url: str, start_seconds: float = 0, track_title: str = "unknown", on_forbidden=None, copy_opus: bool = False):
     before_options = FFMPEG_OPTS["before_options"]
     if start_seconds > 0:
         before_options = f"-ss {start_seconds} {before_options}"
@@ -465,6 +489,7 @@ def _build_ffmpeg_source(stream_url: str, start_seconds: float = 0, track_title:
         options=FFMPEG_OPTS["options"],
         track_title=track_title,
         on_forbidden=on_forbidden,
+        copy_opus=copy_opus,
     )
 
 
@@ -494,8 +519,15 @@ async def resolve_stream(track: Track) -> None:
         logger.error(f"[resolve] could not resolve stream for '{track.title}'")
         raise StreamUnavailableError(track.title)
 
-    track.stream_url = entries[0]["url"]
+    info = entries[0]
+    track.stream_url = info["url"]
+    track.stream_is_opus = _can_copy_opus(info)
     track.stream_resolved_at = time.time()
+    logger.info(
+        f"[resolve] '{track.title}' format_id={info.get('format_id')} acodec={info.get('acodec')} "
+        f"asr={info.get('asr')} channels={info.get('audio_channels')} protocol={info.get('protocol')} "
+        f"-> {'opus passthrough' if track.stream_is_opus else 'ffmpeg encode'}"
+    )
     logger.debug(f"[resolve] '{track.title}' resolved in {track.stream_resolved_at - started:.2f}s")
     _log_stream_url_diagnostics(track.stream_url, track.title)
 
@@ -525,7 +557,7 @@ async def get_playable_source(track: Track, start_seconds: float = 0, on_forbidd
                     f"[play] '{track.title}' is about to play on a stream url that's "
                     f"{age:.0f}s old, this is a plausible cause if it 403s"
                 )
-    return _build_ffmpeg_source(track.stream_url, start_seconds, track_title=track.title, on_forbidden=on_forbidden)
+    return _build_ffmpeg_source(track.stream_url, start_seconds, track_title=track.title, on_forbidden=on_forbidden, copy_opus=track.stream_is_opus)
 
 
 def get_playable_source_from_cache(track: Track, start_seconds: float = 0, on_forbidden=None):
@@ -553,7 +585,7 @@ def get_playable_source_from_cache(track: Track, start_seconds: float = 0, on_fo
             )
     else:
         logger.debug(f"[seek] '{track.title}' has no recorded resolve time for its stream url")
-    return _build_ffmpeg_source(track.stream_url, start_seconds, track_title=track.title, on_forbidden=on_forbidden)
+    return _build_ffmpeg_source(track.stream_url, start_seconds, track_title=track.title, on_forbidden=on_forbidden, copy_opus=track.stream_is_opus)
 
 
 import re

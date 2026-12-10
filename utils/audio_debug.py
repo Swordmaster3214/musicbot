@@ -120,6 +120,15 @@ def build_logged_ffmpeg_source(
 
     sink = _StderrSink(_handle_line, track_title)
 
+    # ffmpeg's ogg muxer batches up to a second of packets per page by
+    # default. that's harmless when ffmpeg reads faster than real time
+    # (normal videos, files), but a live stream only arrives in real
+    # time, so discord.py would get a second of audio at once and then
+    # wait ~80 ms for the next page, every second, which is an audible
+    # stutter. one 20 ms packet per page means each frame goes out as
+    # soon as ffmpeg has it, same as the old PCM pipe.
+    options = f"{options} -page_duration 20000" if options else "-page_duration 20000"
+
     return discord.FFmpegOpusAudio(
         url,
         codec="copy" if copy_opus else None,
